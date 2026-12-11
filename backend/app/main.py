@@ -1,155 +1,187 @@
-"""ZENTRA NOC API - ambiente de demonstração com telemetria de rede simulada.
-
-Todos os dados operacionais deste ambiente são explicitamente fictícios. A única
-integração externa mantida é o motor de IA local Ollama, que analisa os incidentes
-simulados apresentados pela plataforma.
-"""
-from datetime import datetime, timezone, timedelta
+"""ZENTRA native NOC API. Real monitoring of explicitly configured targets."""
+import asyncio, ipaddress, time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from .config import settings
 from .ai_agent import agent as ai_agent, AIError
+from . import monitor
 
-app = FastAPI(
-    title="ZENTRA NOC API",
-    description="Plataforma demonstrativa de monitoramento de redes. Telemetria simulada; IA local real via Ollama.",
-    version="0.5.1-demo",
-)
-app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=False,
-                   allow_methods=["GET", "POST"], allow_headers=["*"])
+stop_event = asyncio.Event()
+monitor_task: asyncio.Task | None = None
 
-NOW = datetime.now(timezone.utc)
-def stamp(minutes: int = 0) -> int:
-    return int((NOW - timedelta(minutes=minutes)).timestamp())
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global monitor_task
+    monitor.init_db()
+    stop_event.clear()
+    monitor_task = asyncio.create_task(monitor.monitor_loop(stop_event))
+    yield
+    stop_event.set()
+    if monitor_task:
+        await monitor_task
 
-HOSTS = [
-    {"id":"1001","name":"Gateway Principal","technical_name":"gw-fw-01","ip":"192.168.10.1","status":"Online","groups":["Infraestrutura","Borda"],"role":"Firewall / Gateway","vendor":"OPNsense (simulado)","site":"Matriz - Fortaleza","uptime":"28d 06h 42m","mac":"00:1A:2B:3C:4D:01"},
-    {"id":"1002","name":"Switch Core","technical_name":"sw-core-01","ip":"192.168.10.2","status":"Online","groups":["Infraestrutura","Switching"],"role":"Switch L3","vendor":"Cisco Catalyst (simulado)","site":"Matriz - Fortaleza","uptime":"41d 13h 08m","mac":"00:1A:2B:3C:4D:02"},
-    {"id":"1003","name":"Servidor DNS/DHCP","technical_name":"srv-net-01","ip":"192.168.10.10","status":"Online","groups":["Servidores","Serviços de rede"],"role":"DNS / DHCP","vendor":"Ubuntu Server (simulado)","site":"Matriz - Fortaleza","uptime":"19d 02h 11m","mac":"00:1A:2B:3C:4D:03"},
-    {"id":"1004","name":"Access Point Administrativo","technical_name":"ap-adm-01","ip":"192.168.20.2","status":"Online","groups":["Wireless","Acesso"],"role":"Access Point","vendor":"Ubiquiti (simulado)","site":"Matriz - Fortaleza","uptime":"12d 18h 30m","mac":"00:1A:2B:3C:4D:04"},
-    {"id":"1005","name":"Switch de Acesso A","technical_name":"sw-acesso-01","ip":"192.168.20.3","status":"Online","groups":["Switching","Acesso"],"role":"Switch L2","vendor":"TP-Link Omada (simulado)","site":"Matriz - Fortaleza","uptime":"31d 04h 19m","mac":"00:1A:2B:3C:4D:05"},
-    {"id":"1006","name":"Servidor de Arquivos","technical_name":"srv-file-01","ip":"192.168.30.10","status":"Online","groups":["Servidores","Infraestrutura"],"role":"File Server","vendor":"Debian (simulado)","site":"Matriz - Fortaleza","uptime":"23d 09h 51m","mac":"00:1A:2B:3C:4D:06"},
-    {"id":"1007","name":"Access Point Comercial","technical_name":"ap-com-01","ip":"192.168.20.4","status":"Offline","groups":["Wireless","Acesso"],"role":"Access Point","vendor":"Ubiquiti (simulado)","site":"Matriz - Fortaleza","uptime":"—","mac":"00:1A:2B:3C:4D:07"},
-    {"id":"1008","name":"Servidor de Monitoramento","technical_name":"srv-mon-01","ip":"192.168.10.20","status":"Online","groups":["Monitoramento","Servidores"],"role":"NMS / Syslog","vendor":"Kali Linux (simulado)","site":"Matriz - Fortaleza","uptime":"08d 17h 02m","mac":"00:1A:2B:3C:4D:08"},
-    {"id":"1009","name":"Notebook Financeiro 01","technical_name":"pc-fin-01","ip":"192.168.40.21","status":"Online","groups":["Estações","Financeiro"],"role":"Endpoint","vendor":"Linux Mint (simulado)","site":"Matriz - Fortaleza","uptime":"03d 05h 12m","mac":"00:1A:2B:3C:4D:09"},
-    {"id":"1010","name":"Notebook RH 01","technical_name":"pc-rh-01","ip":"192.168.40.22","status":"Online","groups":["Estações","RH"],"role":"Endpoint","vendor":"Ubuntu Desktop (simulado)","site":"Matriz - Fortaleza","uptime":"02d 11h 44m","mac":"00:1A:2B:3C:4D:10"},
-    {"id":"1011","name":"Impressora de Rede","technical_name":"prt-adm-01","ip":"192.168.20.50","status":"Online","groups":["Periféricos","Acesso"],"role":"Impressora","vendor":"HP (simulado)","site":"Matriz - Fortaleza","uptime":"15d 01h 02m","mac":"00:1A:2B:3C:4D:11"},
-    {"id":"1012","name":"Link WAN Secundário","technical_name":"wan-backup-01","ip":"10.255.0.2","status":"Online","groups":["WAN","Conectividade"],"role":"Roteador WAN","vendor":"MikroTik (simulado)","site":"Operadora - Fortaleza","uptime":"06d 20h 10m","mac":"00:1A:2B:3C:4D:12"},
-]
+app = FastAPI(title="ZENTRA NOC API", description="Monitoramento nativo de ativos configurados via ICMP e telemetria local.", version="1.0.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=False, allow_methods=["GET","POST","PATCH","DELETE"], allow_headers=["*"])
 
-PROBLEMS = [
- {"id":"EVT-2026-0418","title":"Perda de pacotes acima do limite no link WAN principal","severity":5,"clock":stamp(4),"acknowledged":False,"source":"NMS","asset":"gw-fw-01","category":"WAN","description":"Perda média simulada de 8,4% durante cinco minutos no circuito principal.","recommendation":"Verificar métricas da interface WAN, latência até o próximo salto e estabilidade do circuito."},
- {"id":"EVT-2026-0417","title":"Access Point Comercial sem resposta ao ICMP","severity":4,"clock":stamp(13),"acknowledged":True,"source":"ICMP Probe","asset":"ap-com-01","category":"Wireless","description":"Três verificações consecutivas sem resposta do equipamento.","recommendation":"Validar alimentação PoE, associação ao switch e conectividade da VLAN de gerenciamento."},
- {"id":"EVT-2026-0416","title":"Utilização de banda acima de 85% no uplink do core","severity":3,"clock":stamp(27),"acknowledged":False,"source":"SNMP","asset":"sw-core-01","category":"Banda","description":"Pico de 91% de utilização no uplink durante horário comercial.","recommendation":"Identificar interfaces com maior volume e avaliar QoS ou capacidade do enlace."},
- {"id":"EVT-2026-0415","title":"Aumento de latência no segmento administrativo","severity":3,"clock":stamp(48),"acknowledged":True,"source":"Latency Probe","asset":"192.168.20.0/24","category":"LAN","description":"Latência média simulada de 38 ms, acima do baseline de 8 ms.","recommendation":"Comparar latência por salto e verificar erros ou descartes nas portas de acesso."},
- {"id":"EVT-2026-0414","title":"Taxa de retransmissão TCP elevada no servidor de arquivos","severity":2,"clock":stamp(76),"acknowledged":False,"source":"Flow Analytics","asset":"srv-file-01","category":"TCP","description":"Retransmissões TCP em 3,2% dos fluxos observados.","recommendation":"Investigar congestionamento, duplex, erros físicos e qualidade do caminho de rede."},
- {"id":"EVT-2026-0413","title":"Novo dispositivo identificado na VLAN de usuários","severity":2,"clock":stamp(112),"acknowledged":True,"source":"ARP Watch","asset":"192.168.40.77","category":"Inventário","description":"Endereço MAC ainda não associado ao inventário simulado.","recommendation":"Confirmar autorização do dispositivo e atualizar o inventário de ativos."},
-]
+class HostCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    ip: str
+    technical_name: str | None = Field(default=None, max_length=80)
+    role: str = Field(default="Dispositivo de rede", max_length=80)
+    site: str = Field(default="Não informado", max_length=100)
 
-INTERFACES = [
- {"device":"gw-fw-01","name":"WAN1 / ether1","ip":"203.0.113.10","state":"UP","rx_mbps":82.4,"tx_mbps":31.8,"utilization":84,"errors":12,"vlan":"WAN","speed":"1 Gbps"},
- {"device":"gw-fw-01","name":"LAN / bridge0","ip":"192.168.10.1","state":"UP","rx_mbps":112.8,"tx_mbps":94.2,"utilization":62,"errors":0,"vlan":"TRUNK","speed":"1 Gbps"},
- {"device":"sw-core-01","name":"Gi0/1 - Uplink Gateway","ip":"192.168.10.2","state":"UP","rx_mbps":144.2,"tx_mbps":128.6,"utilization":91,"errors":4,"vlan":"TRUNK","speed":"1 Gbps"},
- {"device":"sw-core-01","name":"Gi0/2 - Servidores","ip":"192.168.10.2","state":"UP","rx_mbps":48.7,"tx_mbps":56.1,"utilization":38,"errors":0,"vlan":"10","speed":"1 Gbps"},
- {"device":"sw-acesso-01","name":"Gi0/1 - Core","ip":"192.168.20.3","state":"UP","rx_mbps":61.3,"tx_mbps":42.5,"utilization":44,"errors":1,"vlan":"TRUNK","speed":"1 Gbps"},
- {"device":"ap-adm-01","name":"WLAN0","ip":"192.168.20.2","state":"UP","rx_mbps":18.6,"tx_mbps":9.4,"utilization":27,"errors":0,"vlan":"20","speed":"866 Mbps"},
- {"device":"ap-com-01","name":"WLAN0","ip":"192.168.20.4","state":"DOWN","rx_mbps":0,"tx_mbps":0,"utilization":0,"errors":0,"vlan":"20","speed":"866 Mbps"},
- {"device":"wan-backup-01","name":"ether1 / Backup WAN","ip":"10.255.0.2","state":"UP","rx_mbps":12.1,"tx_mbps":8.7,"utilization":13,"errors":0,"vlan":"WAN-BKP","speed":"300 Mbps"},
-]
-
-HISTORY = [
- {"time":f"{h:02d}:00","bandwidth":v,"latency":l,"packet_loss":p}
- for h,v,l,p in [(0,22,7,0.1),(2,18,7,0.1),(4,16,6,0),(6,24,8,0.1),(8,68,13,0.4),(10,82,18,0.8),(12,94,31,2.1),(14,88,27,1.4),(16,76,19,0.6),(18,61,14,0.3),(20,39,10,0.1),(22,28,8,0.1)]
-]
-
-TOPOLOGY_NODES = [{"id":h["id"],"name":h["name"],"ip":h["ip"],"type":h["role"],"status":h["status"]} for h in HOSTS]
-TOPOLOGY_EDGES = [
- {"source":"1001","target":"1002","label":"1 Gbps / TRUNK"}, {"source":"1002","target":"1003","label":"VLAN 10"},
- {"source":"1002","target":"1005","label":"1 Gbps / TRUNK"}, {"source":"1005","target":"1004","label":"VLAN 20"},
- {"source":"1005","target":"1007","label":"VLAN 20"}, {"source":"1002","target":"1006","label":"VLAN 30"},
- {"source":"1002","target":"1008","label":"VLAN 10"}, {"source":"1005","target":"1009","label":"VLAN 40"},
- {"source":"1005","target":"1010","label":"VLAN 40"}, {"source":"1005","target":"1011","label":"VLAN 20"},
- {"source":"1001","target":"1012","label":"WAN BACKUP"},
-]
-
-SECURITY_EVENTS = [
- {"id":"SOC-8801","time":stamp(8),"severity":"Alta","title":"Múltiplas tentativas de conexão bloqueadas","source_ip":"198.51.100.24","destination":"192.168.10.1:22","status":"Bloqueado","category":"Firewall","detail":"Padrão de tentativas repetidas detectado no perímetro (evento fictício)."},
- {"id":"SOC-8800","time":stamp(32),"severity":"Média","title":"Varredura de portas identificada na rede de laboratório","source_ip":"192.168.40.77","destination":"192.168.10.0/24","status":"Em análise","category":"Network IDS","detail":"Comportamento de descoberta de serviços observado na simulação."},
- {"id":"SOC-8799","time":stamp(65),"severity":"Baixa","title":"Alteração de endereço MAC em porta de acesso","source_ip":"00:1A:2B:3C:4D:77","destination":"sw-acesso-01 Gi0/8","status":"Resolvido","category":"Switching","detail":"Novo MAC detectado em porta de usuário; inventário ainda não atualizado."},
- {"id":"SOC-8798","time":stamp(103),"severity":"Média","title":"Consulta DNS para domínio classificado como suspeito","source_ip":"192.168.40.21","destination":"srv-net-01:53","status":"Bloqueado","category":"DNS","detail":"Consulta retida pela política DNS fictícia do cenário."},
-]
+class HostUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=80)
+    technical_name: str | None = Field(default=None, max_length=80)
+    role: str | None = Field(default=None, max_length=80)
+    site: str | None = Field(default=None, max_length=100)
+    enabled: bool | None = None
 
 @app.get("/")
-async def root(): return {"name":"ZENTRA NOC API","version":"0.5.1-demo","docs":"/docs","demo_mode":True}
+async def root(): return {"name":"ZENTRA NOC API", "version":"1.0.0", "docs":"/docs", "mode":"real"}
 
 @app.get("/api/health")
 async def health():
     ai = await ai_agent.status()
-    return {"api":"online","mode":"demo","demo_mode":True,"network_data":"simulated","ai":"online" if ai.get("available") and ai.get("model_installed") else "unavailable","ai_message":ai.get("message"),"timestamp":datetime.now(timezone.utc).isoformat()}
+    return {"api":"online", "mode":"real", "demo_mode":False, "network_data":"live_icmp_local_interfaces_and_metrics",
+            "monitor":"online" if monitor_task and not monitor_task.done() else "offline",
+            "ai":"online" if ai.get("available") and ai.get("model_installed") else "unavailable",
+            "ai_message":ai.get("message"), "timestamp":datetime.now(timezone.utc).isoformat()}
 
 @app.get("/api/overview")
 async def overview():
-    online=sum(h["status"]=="Online" for h in HOSTS)
-    return {"total_hosts":len(HOSTS),"enabled_hosts":len(HOSTS),"online_hosts":online,"offline_or_unknown_hosts":len(HOSTS)-online,
-      "active_problems":len(PROBLEMS),"critical_problems":sum(p["severity"]>=4 for p in PROBLEMS),"availability_percent":round(online/len(HOSTS)*100,1),
-      "bandwidth_mbps":82.4,"latency_ms":18.6,"packet_loss_percent":0.8,"interfaces_up":sum(i["state"]=="UP" for i in INTERFACES),
-      "interfaces_total":len(INTERFACES),"source":"simulated","collected_at":datetime.now(timezone.utc).isoformat()}
+    hosts = monitor.list_hosts()
+    enabled_hosts = [host for host in hosts if host["enabled"]]
+    checked_hosts = [host for host in enabled_hosts if host["last_check"]]
+    online = sum(host["last_status"] == "Online" for host in enabled_hosts)
+    incidents=monitor.get_incidents(); local=monitor.local_metrics()
+    interfaces=monitor.interface_totals()
+    latencies=[host["latency_ms"] for host in checked_hosts
+              if host["last_status"] == "Online" and host["latency_ms"] is not None]
+    return {"total_hosts":len(hosts),"enabled_hosts":len(enabled_hosts),"online_hosts":online,
+      "offline_or_unknown_hosts":len(enabled_hosts)-online,"active_problems":len(incidents),"critical_problems":sum(i["severity"]>=4 for i in incidents),
+      "availability_percent":round(online/len(checked_hosts)*100,1) if checked_hosts else 0,
+      "bandwidth_mbps":interfaces["bandwidth_mbps"],
+      "latency_ms":round(sum(latencies)/len(latencies),2) if latencies else 0,
+      "packet_loss_percent":round((len(checked_hosts)-online)/len(checked_hosts)*100,2) if checked_hosts else 0,
+      "interfaces_up":interfaces["up"],"interfaces_total":interfaces["total"],"source":"live","collected_at":datetime.now(timezone.utc).isoformat(),"local_cpu_percent":local["cpu_percent"],
+      "local_memory_percent":local["memory_used_percent"],"local_disk_percent":local["disk_used_percent"]}
 
 @app.get("/api/hosts")
-async def hosts(): return HOSTS
+async def hosts(): return [monitor.host_payload(h) for h in monitor.list_hosts()]
+
+@app.post("/api/hosts", status_code=201)
+async def create_host(payload: HostCreate):
+    try:
+        ipaddress.ip_address(payload.ip)
+        return monitor.host_payload(monitor.add_host(payload.model_dump()))
+    except ValueError as exc: raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        if "UNIQUE constraint failed" in str(exc): raise HTTPException(409,"Este IP já está cadastrado.") from exc
+        raise
+
+@app.patch("/api/hosts/{host_id}")
+async def update_host(host_id: str, payload: HostUpdate):
+    updates = {key: value for key, value in payload.model_dump(exclude_unset=True).items()
+               if value is not None}
+    if not updates:
+        raise HTTPException(400, "Informe ao menos um campo para atualizar.")
+    with monitor.connect() as db:
+        row = db.execute("SELECT id FROM hosts WHERE id=?", (host_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Ativo não encontrado")
+        columns = ", ".join(f"{key}=?" for key in updates)
+        db.execute(f"UPDATE hosts SET {columns} WHERE id=?",
+                   (*[int(value) if key == "enabled" else value
+                     for key, value in updates.items()], host_id))
+    host = next(h for h in monitor.list_hosts() if h["id"] == host_id)
+    return monitor.host_payload(host)
+
+@app.post("/api/hosts/{host_id}/check")
+async def check_host(host_id: str):
+    host = next((h for h in monitor.list_hosts() if h["id"] == host_id), None)
+    if not host:
+        raise HTTPException(404, "Ativo não encontrado")
+    await monitor.check_host(host)
+    return monitor.host_payload(next(h for h in monitor.list_hosts() if h["id"] == host_id))
+
+@app.delete("/api/hosts/{host_id}")
+async def delete_host(host_id: str):
+    with monitor.connect() as db:
+        row=db.execute("SELECT id FROM hosts WHERE id=?",(host_id,)).fetchone()
+        if not row: raise HTTPException(404,"Ativo não encontrado")
+        db.execute("DELETE FROM incidents WHERE host_id=?",(host_id,)); db.execute("DELETE FROM checks WHERE host_id=?",(host_id,)); db.execute("DELETE FROM hosts WHERE id=?",(host_id,))
+    return {"deleted":host_id}
 
 @app.get("/api/hosts/{hostid}/metrics")
 async def host_metrics(hostid: str):
-    host=next((h for h in HOSTS if h["id"]==hostid),None)
+    host=next((h for h in monitor.list_hosts() if h["id"]==hostid),None)
     if not host: raise HTTPException(404,"Ativo não encontrado")
-    seed=int(hostid)
-    return {"hostid":hostid,"cpu_percent":round(18+(seed%7)*6.3,1),"memory_available_percent":round(72-(seed%5)*4.1,1),
-      "disk_used_percent":round(41+(seed%6)*5.2,1),"interfaces":[i for i in INTERFACES if i["device"]==host["technical_name"]],"source":"simulated"}
+    if ipaddress.ip_address(host["ip"]).is_loopback: return {"hostid":hostid,**monitor.local_metrics()}
+    return {"hostid":hostid,"status":host["last_status"],"latency_ms":host["latency_ms"],"last_check":host["last_check"],"source":"icmp"}
 
 @app.get("/api/interfaces")
-async def interfaces(): return {"items":INTERFACES,"total":len(INTERFACES),"up":sum(i["state"]=="UP" for i in INTERFACES),"source":"simulated"}
+async def interfaces():
+    result = monitor.interface_totals()
+    return {**result, "source":"local_os_counters",
+            "message":"Interfaces e contadores reais do servidor ZENTRA. Interfaces de roteadores e switches exigem SNMP."}
 
 @app.get("/api/network/history")
-async def network_history(): return {"items":HISTORY,"source":"simulated","period":"24h"}
+async def network_history(): return {"items":monitor.get_history(),"source":"live_checks","period":"24h"}
 
 @app.get("/api/problems")
-async def problems(): return PROBLEMS
-
+async def problems(): return monitor.get_incidents()
 @app.get("/api/incidents")
-async def incidents(): return PROBLEMS
+async def incidents(): return monitor.get_incidents(active_only=False)
+
+@app.post("/api/incidents/{incident_id}/acknowledge")
+async def acknowledge(incident_id: str):
+    with monitor.connect() as db:
+        cur=db.execute("UPDATE incidents SET acknowledged=1 WHERE id=?",(incident_id,))
+        if not cur.rowcount: raise HTTPException(404,"Incidente não encontrado")
+    return {"id":incident_id,"acknowledged":True}
 
 @app.get("/api/security")
-async def security():
-    return {"connected":True,"status":"demo","message":"Painel SOC preenchido com eventos fictícios para apresentação. Não representa detecções reais.","events":SECURITY_EVENTS,"total":len(SECURITY_EVENTS),"source":"simulated"}
+async def security(): return {"connected":False,"status":"not_configured","message":"Nenhuma fonte de logs de segurança foi configurada. O ZENTRA não inventa eventos SOC.","events":[],"total":0,"source":"none"}
 
 @app.get("/api/topology")
-async def topology(): return {"nodes":TOPOLOGY_NODES,"edges":TOPOLOGY_EDGES,"message":"Topologia lógica ilustrativa da empresa simulada.","source":"simulated"}
+async def topology():
+    hosts=monitor.list_hosts()
+    return {"nodes":[{"id":h["id"],"name":h["name"],"ip":h["ip"],"type":h["role"],"status":h["last_status"],"enabled":bool(h["enabled"]),"latency_ms":h["latency_ms"],"last_check":h["last_check"]} for h in hosts],"edges":[],"message":"Inventário real dos ativos cadastrados. Conexões físicas ainda não foram descobertas.","source":"live_inventory"}
 
 @app.get("/api/reports/summary")
 async def report_summary():
     o=await overview()
-    return {"hosts_total":o["total_hosts"],"problems_active":o["active_problems"],"critical_problems":o["critical_problems"],"availability_percent":o["availability_percent"],"bandwidth_mbps":o["bandwidth_mbps"],"latency_ms":o["latency_ms"],"source":"simulated","generated_at":datetime.now(timezone.utc).isoformat()}
-
+    return {"hosts_total":o["total_hosts"],"problems_active":o["active_problems"],"critical_problems":o["critical_problems"],"availability_percent":o["availability_percent"],"bandwidth_mbps":o["bandwidth_mbps"],"latency_ms":o["latency_ms"],"source":"live","generated_at":datetime.now(timezone.utc).isoformat()}
 @app.get("/api/reports")
 async def reports():
-    return {"summary":await report_summary(),"availability_by_day":[{"day":d,"availability":v} for d,v in [("Seg",99.91),("Ter",99.94),("Qua",99.82),("Qui",99.96),("Sex",99.88),("Sáb",99.98),("Dom",99.97)]],"top_talkers":[{"host":"srv-file-01","traffic_gb":184.2},{"host":"pc-fin-01","traffic_gb":72.8},{"host":"srv-mon-01","traffic_gb":51.4},{"host":"ap-adm-01","traffic_gb":38.6}],"source":"simulated"}
+    summary=await report_summary()
+    collected=monitor.get_reports()
+    return {"summary":summary,**collected,"source":"live"}
 
 @app.get("/api/settings")
 async def get_settings():
-    return {"environment":"demo","demo_mode":True,"data_policy":"Todos os dados operacionais são simulados. Apenas a IA é uma integração real.","integrations":{"network_monitoring":{"configured":True,"mode":"simulated","protocols":["SNMP","ICMP","NetFlow (simulados)"]},"security":{"configured":True,"mode":"simulated"},"ai":{"provider":"Ollama local","configured":True,"mode":"real"}}}
+    return {"environment":"production-like","demo_mode":False,"data_policy":"Dados operacionais vêm das verificações ICMP reais dos ativos cadastrados, dos contadores das interfaces locais do servidor e das métricas locais. Métricas não coletadas são exibidas como indisponíveis, nunca simuladas.",
+      "monitor_interval_seconds":monitor.MONITOR_INTERVAL_SECONDS,"database":"SQLite (WAL)","integrations":{"network_monitoring":{"configured":True,"mode":"icmp_and_local_interface_counters","protocols":["ICMP","Local interface counters","Local system metrics"]},"snmp":{"configured":False,"mode":"not_configured"},"security":{"configured":False,"mode":"not_configured"},"ai":{"provider":"Ollama local","configured":True,"mode":"optional"}}}
 
 @app.get("/api/ai/status")
 async def ai_status(): return await ai_agent.status()
-
 @app.get("/api/ai/analysis")
 async def ai_analysis():
-    try: return await ai_agent.analyze({"scope":"network_operations_center","count":len(PROBLEMS),"note":"Dados de rede simulados para demonstração"},PROBLEMS[:30])
-    except AIError as exc: raise HTTPException(status_code=503,detail=str(exc)) from exc
-
+    try:
+        hosts=monitor.list_hosts(); incidents=monitor.get_incidents()
+        context={"scope":"live_network_operations_center","hosts":hosts,
+                 "interfaces":monitor.get_interfaces(),"history":monitor.get_history(),
+                 "local_metrics":monitor.local_metrics(),"source":"live"}
+        return await ai_agent.analyze(context,incidents)
+    except AIError as exc: raise HTTPException(503,detail=str(exc)) from exc
 @app.post("/api/ai/analyze/{eventid}")
 async def ai_analyze_event(eventid: str):
-    incident=next((p for p in PROBLEMS if p["id"]==eventid),None)
+    incident=next((p for p in monitor.get_incidents(active_only=False) if p["id"]==eventid),None)
     if not incident: raise HTTPException(404,"Incidente não encontrado")
-    try: return await ai_agent.analyze(incident,[p for p in PROBLEMS if p["id"]!=eventid][:20])
-    except AIError as exc: raise HTTPException(status_code=503,detail=str(exc)) from exc
+    try: return await ai_agent.analyze(incident,monitor.get_incidents())
+    except AIError as exc: raise HTTPException(503,detail=str(exc)) from exc
